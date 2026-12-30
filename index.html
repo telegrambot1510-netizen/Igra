@@ -330,7 +330,7 @@
     .scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.24); border-radius: 9999px; }
   </style>
 </head>
-<body class="pt-9 pb-6 px-3 sm:px-5 safe-pad">
+<body class="pt-11 pb-6 px-3 sm:px-5 safe-pad">
   <!-- Decorative Garland -->
   <div class="garland" aria-hidden="true">
     <span class="bulb"></span><span class="bulb"></span><span class="bulb"></span><span class="bulb"></span>
@@ -1726,21 +1726,39 @@
       if (!state.geminiKey) { showToast('Сначала добавь Gemini API-ключ в настройках «🤖 ИИ».'); return; }
       state.aiBusy = true;
       render();
+      const models = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.5-flash'];
+      const prompt = `Сгенерируй ровно 6 весёлых вопросов для домашней викторины на русском языке по теме: "${topic}". Верни ТОЛЬКО валидный JSON массив объектов: [{"cat":"Категория","pts":100,"q":"Вопрос?","options":["А","Б","В","Г"],"correct":0,"fun":"Смешная реплика ведущего"}]. pts от 100 до 500, correct индекс 0..3.`;
+      let lastErr = '';
       try {
-        const prompt = `Сгенерируй ровно 6 весёлых вопросов для домашней викторины на русском языке по теме: "${topic}". Верни ТОЛЬКО валидный JSON массив объектов: [{"cat":"Категория","pts":100,"q":"Вопрос?","options":["А","Б","В","Г"],"correct":0,"fun":"Смешная реплика ведущего"}]. pts от 100 до 500, correct индекс 0..3.`;
-        const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(state.geminiKey)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { responseMimeType: 'application/json', temperature: 0.85 }
-          })
-        });
-        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        const data = await resp.json();
-        const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed) || parsed.length === 0) throw new Error('Empty JSON');
+        let parsed = null;
+        for (const model of models) {
+          const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': state.geminiKey.trim()
+            },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: { responseMimeType: 'application/json', temperature: 0.85 }
+            })
+          });
+          if (!resp.ok) {
+            const errTxt = await resp.text().catch(() => '');
+            lastErr = `${model}: HTTP ${resp.status}`;
+            console.warn('Gemini API error:', model, resp.status, errTxt);
+            continue;
+          }
+          const data = await resp.json();
+          const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+          const jsonStr = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+          const candidate = JSON.parse(jsonStr);
+          if (Array.isArray(candidate) && candidate.length > 0) {
+            parsed = candidate;
+            break;
+          }
+        }
+        if (!parsed) throw new Error(lastErr || 'Пустой ответ');
         const aiPack = {
           id: 'custom_ai_' + Date.now(),
           name: `🤖 ${topic.slice(0, 22)}`,
@@ -1760,9 +1778,9 @@
         state.questions._packId = aiPack.id;
         closeModal();
         showToast(`ИИ создал и сохранил набор «${aiPack.name}»!`);
-        setHostMessage(`Готово! Загрузил свежий пакет «${topic}» прямо из нейросети!`, true);
-      } catch (_) {
-        showToast('Не удалось сгенерировать вопросы (проверь ключ/сеть).');
+        setHostMessage(`Готово! Загрузил свежий пакет ${topic} прямо из нейросети!`, true);
+      } catch (e) {
+        showToast(`Ошибка ИИ: ${(e && e.message) ? e.message : 'проверь ключ/сеть'}`);
       } finally {
         state.aiBusy = false;
         render();
@@ -1843,7 +1861,7 @@
           <div class="p-3 rounded-xl bg-slate-900/60 border border-slate-700 space-y-2">
             <div class="font-bold text-yellow-300">✨ Сгенерировать набор вопросов через Gemini</div>
             <p class="text-xs text-slate-300">Сгенерированные наборы автоматически сохраняются в «📝 Свои вопросы»!</p>
-            <input id="inpGeminiKey" type="password" value="${esc(state.geminiKey)}" placeholder="AIza..." class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-600 text-white text-xs" />
+            <input id="inpGeminiKey" type="password" value="${esc(state.geminiKey)}" placeholder="AQ... или AIza..." class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-600 text-white text-xs" />
             <div class="flex gap-2">
               <input id="inpAiTopic" type="text" placeholder="Тема: СССР, наша семья, 90-е..." class="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-600 text-white text-sm" />
               <button id="btnGenAi" class="comic-btn px-4 py-2 rounded-lg bg-purple-500 text-white font-black text-xs whitespace-nowrap">${state.aiBusy ? 'Думаю...' : 'Создать'}</button>
