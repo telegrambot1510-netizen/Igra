@@ -917,10 +917,13 @@
       clientConn = null;
     }
 
-    function publishJson(topic, payload) {
+    let hostStateSeq = 0;
+    let clientLastSeq = -1;
+
+    function publishJson(topic, payload, qos = 1) {
       if (!mqttClient || !mqttClient.connected) return false;
       try {
-        mqttClient.publish(topic, JSON.stringify(payload), { qos: 0 });
+        mqttClient.publish(topic, JSON.stringify(payload), { qos });
         return true;
       } catch (_) {
         return false;
@@ -1035,6 +1038,8 @@
         hostHandleWagerBet(data.id, data.amount);
       } else if (data.type === 'wagerAnswer') {
         hostHandleWagerAnswer(data.id, data.option);
+      } else if (data.type === 'resync') {
+        broadcastHostState();
       } else if (data.type === 'setTeam') {
         const p = state.players.find(x => x.id === data.id);
         if (p && TEAMS.some(t => t.id === data.team)) {
@@ -1047,10 +1052,17 @@
 
     function broadcastHostState() {
       if (!mqttClient || !mqttClient.connected) return;
+      hostStateSeq += 1;
       const q = getCurrentQuestion();
       const buzzedP = state.players.find(p => p.id === state.buzzedPlayerId);
-      const base = {
-        type: 'state',
+      const scores = {};
+      const teams = {};
+      state.players.forEach(p => { scores[p.id] = p.score; teams[p.id] = p.team; });
+
+      publishJson(topicAll(state.roomCode), {
+        type: 'state_all',
+        seq: hostStateSeq,
+        qIndex: state.qIndex,
         screen: state.screen,
         gameMode: state.gameMode,
         phase: state.phase,
@@ -1061,26 +1073,26 @@
         isDouble: state.isDouble,
         buzzedPlayerId: state.buzzedPlayerId,
         buzzedName: buzzedP ? buzzedP.name : '',
+        lockedOutIds: [...state.lockedOutIds],
+        votes: { ...state.votes },
+        scores,
+        teams,
         correct: state.phase === 'reveal' && q ? q.correct : null,
         hostMessage: state.hostMessage,
         wagerPhase: state.wagerPhase,
         wagerQuestion: state.wagerQuestion ? { q: state.wagerQuestion.q, options: state.wagerQuestion.options, cat: state.wagerQuestion.cat } : null,
+        wagerBets: { ...state.wagerBets },
+        wagerAnswers: { ...state.wagerAnswers },
         teamMode: state.teamMode
-      };
-      state.players.forEach(p => {
-        if (!p.remote) return;
-        publishJson(topicClient(state.roomCode, p.id), {
-          ...base,
-          lockedOut: state.lockedOutIds.includes(p.id),
-          myVote: state.votes[p.id] !== undefined ? state.votes[p.id] : null,
-          myScore: p.score,
-          myBet: state.wagerBets[p.id] !== undefined ? state.wagerBets[p.id] : null,
-          myWagerAns: state.wagerAnswers[p.id] !== undefined ? state.wagerAnswers[p.id] : null,
-          maxBet: Math.max(100, p.score),
-          myTeam: p.team
-        });
-      });
+      }, 1);
     }
+
+    // Keep-alive sync every 2s so NO iPhone can ever stay stuck on ПОЗДНО
+    setInterval(() => {
+      if (state.role === 'host' && mqttClient && mqttClient.connected && state.players.some(p => p.remote)) {
+        broadcastHostState();
+      }
+    }, 2000);
 
     function connectPlayerToRoom(code) {
       destroyPeer();
@@ -1160,8 +1172,10 @@
           if (msg.type === 'joined') {
             if (joinRetry) clearInterval(joinRetry);
             clearTimeout(failTimer);
+            clientLastSeq = -1;
             state.clientJoined = true;
             state.clientStatus = 'joined';
+            publishJson(topicHost(cleanCode), { type: 'resync', id: state.myId }, 0);
             sfxCorrect();
             updateConnBadge();
             render();
@@ -1170,6 +1184,27 @@
             clearTimeout(failTimer);
             showToast(msg.msg || 'Ошибка входа');
             state.clientStatus = 'error';
+            render();
+          } else if (msg.type === 'state_all') {
+            if (typeof msg.seq === 'number' && msg.seq < clientLastSeq) return;
+            clientLastSeq = typeof msg.seq === 'number' ? msg.seq : clientLastSeq;
+            const pid = state.myId;
+            const myScore = (msg.scores && msg.scores[pid] !== undefined) ? msg.scores[pid] : (state.clientView.myScore || 0);
+            const myTeam = (msg.teams && msg.teams[pid]) ? msg.teams[pid] : (state.clientView.myTeam || 'blue');
+            const lockedOut = Array.isArray(msg.lockedOutIds) && msg.lockedOutIds.includes(pid);
+            const myVote = (msg.votes && msg.votes[pid] !== undefined) ? msg.votes[pid] : null;
+            const myBet = (msg.wagerBets && msg.wagerBets[pid] !== undefined) ? msg.wagerBets[pid] : null;
+            const myWagerAns = (msg.wagerAnswers && msg.wagerAnswers[pid] !== undefined) ? msg.wagerAnswers[pid] : null;
+            state.clientView = {
+              ...msg,
+              myScore,
+              myTeam,
+              lockedOut,
+              myVote,
+              myBet,
+              myWagerAns,
+              maxBet: Math.max(100, myScore)
+            };
             render();
           } else if (msg.type === 'state') {
             state.clientView = msg;
@@ -1667,11 +1702,13 @@
       if (state.phase === 'question') {
         state.buzzedPlayerId = playerId;
         state.phase = 'buzzed';
+        broadcastHostState();
         sfxBuzz();
         setHostMood('happy', 1500);
         const sec = (ms / 1000).toFixed(2);
-        setHostMessage(formatRoast(pick(ROASTS.buzzerWinner), { name: p.name, time: sec }), true);
+        state.hostMessage = formatRoast(pick(ROASTS.buzzerWinner), { name: p.name, time: sec });
         render();
+        speakText(state.hostMessage);
       }
     }
 
@@ -2751,7 +2788,7 @@
       let btnClass = '', btnLabel = 'ЖМИ!', subText = 'Кто первый — тот отвечает!', disabled = false;
       if (v.lockedOut) { btnClass = 'waiting'; btnLabel = 'МИМО'; subText = 'Ход перешёл другим 🔥'; disabled = true; }
       else if (iAmWinner) { btnClass = 'winner'; btnLabel = 'ОТВЕЧАЙ!'; subText = 'Ты первым! Говори ответ!'; disabled = true; }
-      else if (someoneElse || v.phase !== 'question') { btnClass = 'waiting'; btnLabel = someoneElse ? 'ПОЗДНО' : 'ЖДИ'; subText = someoneElse ? `Опередил(а): ${v.buzzedName}` : 'Жди следующий вопрос'; disabled = true; }
+      else if (someoneElse || v.phase !== 'question') { btnClass = 'waiting'; btnLabel = someoneElse ? 'ПОЗДНО' : 'ЖДИ'; subText = someoneElse ? `Опередил: ${v.buzzedName}` : 'Жди следующий вопрос'; disabled = true; }
 
       return `
         <div class="max-w-sm mx-auto mt-1 flex flex-col items-center">
@@ -2952,10 +2989,17 @@
       const btnBackHome = document.getElementById('btnBackHome');
       if (btnBackHome) btnBackHome.onclick = () => { destroyPeer(); state.role = 'landing'; render(); };
       const btnPhoneBuzz = document.getElementById('btnPhoneBuzz');
-      if (btnPhoneBuzz) btnPhoneBuzz.onclick = () => {
-        ensureAudio(); sfxBuzz();
-        if (clientConn && clientConn.open) clientConn.send({ type: 'buzz', id: state.myId });
-      };
+      if (btnPhoneBuzz) {
+        const fireBuzz = (e) => {
+          if (btnPhoneBuzz.disabled) return;
+          if (e) e.preventDefault();
+          ensureAudio(); sfxBuzz();
+          btnPhoneBuzz.disabled = true;
+          btnPhoneBuzz.classList.add('waiting');
+          if (clientConn && clientConn.open) publishJson(topicHost(state.joinCode), { type: 'buzz', id: state.myId }, 0);
+        };
+        btnPhoneBuzz.onpointerdown = fireBuzz;
+      }
       document.querySelectorAll('[data-client-vote]').forEach(btn => {
         btn.onclick = () => {
           ensureAudio(); sfxPop();
