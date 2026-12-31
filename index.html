@@ -934,7 +934,9 @@
     }
 
     let hostStateSeq = 0;
+    const HOST_BOOT_ID = Math.random().toString(36).slice(2, 8);
     let clientLastSeq = -1;
+    let clientHostBootId = '';
 
     function publishJson(topic, payload, qos = 0, retain = false) {
       if (!mqttClient || !mqttClient.connected) return false;
@@ -1071,7 +1073,7 @@
       }
     }
 
-    function broadcastHostState() {
+    function broadcastHostState(qos = 0) {
       if (!mqttClient || !mqttClient.connected) return;
       hostStateSeq += 1;
       const q = getCurrentQuestion();
@@ -1082,6 +1084,7 @@
 
       publishJson(topicAll(state.roomCode), {
         type: 'state_all',
+        bootId: HOST_BOOT_ID,
         seq: hostStateSeq,
         qIndex: state.qIndex,
         screen: state.screen,
@@ -1105,15 +1108,15 @@
         wagerBets: { ...state.wagerBets },
         wagerAnswers: { ...state.wagerAnswers },
         teamMode: state.teamMode
-      }, 0, true);
+      }, qos, true);
     }
 
-    // Keep-alive sync every 2s so NO iPhone can ever stay stuck on ПОЗДНО
+    // Keep-alive sync every 2s so NO iPhone can ever stay stuck on ГОТОВО or ПОЗДНО
     setInterval(() => {
       if (state.role === 'host' && mqttClient && mqttClient.connected && state.players.some(p => p.remote)) {
-        broadcastHostState();
+        broadcastHostState(0);
       }
-    }, 6000);
+    }, 2000);
 
     function connectPlayerToRoom(code) {
       destroyPeer();
@@ -1215,7 +1218,14 @@
               render();
             }
           } else if (msg.type === 'state_all') {
-            if (typeof msg.seq === 'number' && msg.seq < clientLastSeq && (clientLastSeq - msg.seq) < 50) return;
+            const newBoot = msg.bootId && msg.bootId !== clientHostBootId;
+            if (newBoot) {
+              clientHostBootId = msg.bootId;
+              clientLastSeq = -1;
+            }
+            const qChanged = typeof msg.qIndex === 'number' && msg.qIndex !== state.clientView.qIndex;
+            const screenChanged = msg.screen && msg.screen !== state.clientView.screen;
+            if (!newBoot && !qChanged && !screenChanged && typeof msg.seq === 'number' && msg.seq < clientLastSeq) return;
             clientLastSeq = typeof msg.seq === 'number' ? msg.seq : clientLastSeq;
             const pid = state.myId;
             const myScore = (msg.scores && msg.scores[pid] !== undefined) ? msg.scores[pid] : (state.clientView.myScore || 0);
@@ -1709,11 +1719,13 @@
 
       if (state.isDouble) {
         state.hostMessage = `${pick(ROASTS.doubleIntro)} ${q.cat} за ${getCurrentPts()}! ${q.q}`;
-        broadcastHostState();
+        broadcastHostState(1);
+        setTimeout(() => { if (state.screen === 'playing' && state.phase === 'question') broadcastHostState(1); }, 300);
         sfxDouble();
       } else {
         state.hostMessage = `${q.cat} за ${getCurrentPts()}! ${q.q}`;
-        broadcastHostState();
+        broadcastHostState(1);
+        setTimeout(() => { if (state.screen === 'playing' && state.phase === 'question') broadcastHostState(1); }, 300);
       }
       startQuestionTimer();
       render();
