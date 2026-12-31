@@ -1881,41 +1881,81 @@
     // =========================================================================
     async function generateQuestionsWithAI(topic) {
       if (!state.geminiKey) { showToast('Сначала добавь Gemini API-ключ в настройках «🤖 ИИ».'); return; }
+      const apiKey = state.geminiKey.trim();
       state.aiBusy = true;
       render();
-      const models = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.5-flash'];
       const prompt = `Сгенерируй ровно 6 весёлых вопросов для домашней викторины на русском языке по теме: "${topic}". Верни ТОЛЬКО валидный JSON массив объектов: [{"cat":"Категория","pts":100,"q":"Вопрос?","options":["А","Б","В","Г"],"correct":0,"fun":"Смешная реплика ведущего"}]. pts от 100 до 500, correct индекс 0..3.`;
+      const defaultModels = [
+        'gemini-3.5-flash-lite',
+        'gemini-3.1-flash-lite',
+        'gemini-3.8-flash',
+        'gemini-4-hydrogen',
+        'gemini-helium'
+      ];
       let lastErr = '';
+      const tried = new Set();
+      const tryModel = async (model) => {
+        if (!model || tried.has(model)) return null;
+        tried.add(model);
+        const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { responseMimeType: 'application/json', temperature: 0.85 }
+          })
+        });
+        if (!resp.ok) {
+          let detail = '';
+          try {
+            const errJson = await resp.json();
+            detail = errJson?.error?.message ? ` — ${String(errJson.error.message).slice(0, 90)}` : '';
+          } catch (_) {
+            const errTxt = await resp.text().catch(() => '');
+            if (errTxt) detail = ` — ${errTxt.slice(0, 90)}`;
+          }
+          lastErr = `${model}: HTTP ${resp.status}${detail}`;
+          console.warn('Gemini API error:', model, resp.status, detail);
+          return null;
+        }
+        const data = await resp.json();
+        const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        const jsonStr = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+        const match = jsonStr.match(/\[[\s\S]*\]/);
+        const candidate = JSON.parse(match ? match[0] : jsonStr);
+        return (Array.isArray(candidate) && candidate.length > 0) ? candidate : null;
+      };
       try {
         let parsed = null;
-        for (const model of models) {
-          const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': state.geminiKey.trim()
-            },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: { responseMimeType: 'application/json', temperature: 0.85 }
-            })
+        for (const model of defaultModels) {
+          parsed = await tryModel(model);
+          if (parsed) break;
+        }
+        // Fallback: auto-discover active generateContent models for this API key
+        if (!parsed) {
+          const listResp = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
+            headers: { 'x-goog-api-key': apiKey }
           });
-          if (!resp.ok) {
-            const errTxt = await resp.text().catch(() => '');
-            lastErr = `${model}: HTTP ${resp.status}`;
-            console.warn('Gemini API error:', model, resp.status, errTxt);
-            continue;
-          }
-          const data = await resp.json();
-          const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-          const jsonStr = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-          const candidate = JSON.parse(jsonStr);
-          if (Array.isArray(candidate) && candidate.length > 0) {
-            parsed = candidate;
-            break;
+          if (listResp.ok) {
+            const listData = await listResp.json();
+            const avail = (listData.models || [])
+              .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+              .map(m => String(m.name || '').replace(/^models\//, ''))
+              .filter(n => /^gemini-/i.test(n) && !/(image|tts|live|transcribe|embedding|audio|video|cyber|banana|robotics)/i.test(n));
+            avail.sort((a, b) => {
+              const score = s => (/flash-lite/i.test(s) ? 0 : /flash/i.test(s) ? 1 : /helium|hydrogen/i.test(s) ? 2 : 3);
+              return score(a) - score(b);
+            });
+            for (const model of avail.slice(0, 6)) {
+              parsed = await tryModel(model);
+              if (parsed) break;
+            }
           }
         }
-        if (!parsed) throw new Error(lastErr || 'Пустой ответ');
+        if (!parsed) throw new Error(lastErr || 'Не найдена доступная модель для этого ключа');
         const aiPack = {
           id: 'custom_ai_' + Date.now(),
           name: `🤖 ${topic.slice(0, 22)}`,
