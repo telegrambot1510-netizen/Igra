@@ -1028,6 +1028,10 @@
         render();
       } else if (data.type === 'buzz') {
         hostHandleBuzz(data.id);
+      } else if (data.type === 'buzzAnswer') {
+        if (state.screen === 'playing' && state.gameMode === 'buzzer' && state.phase === 'buzzed' && state.buzzedPlayerId === data.id) {
+          markBuzzerAnswer(false, Number(data.option));
+        }
       } else if (data.type === 'vote') {
         hostHandleVote(data.id, data.option);
       } else if (data.type === 'react') {
@@ -2411,7 +2415,7 @@
               ${state.phase === 'buzzed' && buzzedP ? `
                 <div class="mt-4 p-3 rounded-2xl bg-yellow-400/20 border-3 border-yellow-400 flex flex-wrap items-center justify-between gap-3 pop-in">
                   <div class="font-black text-yellow-300 text-base sm:text-lg">
-                    ⚡ Отвечает: ${buzzedP.emoji} ${esc(buzzedP.name)}!
+                    ⚡ Отвечает: ${buzzedP.emoji} ${esc(buzzedP.name)}! (выбирает на телефоне или на ТВ)
                   </div>
                   <div class="flex gap-2">
                     <button id="btnMarkRight" class="comic-btn px-4 py-2 rounded-xl bg-emerald-500 text-white font-black text-sm">✅ Верно (+${pts})</button>
@@ -2785,9 +2789,32 @@
 
       const iAmWinner = v.buzzedPlayerId === state.myId;
       const someoneElse = v.buzzedPlayerId && !iAmWinner;
+      if (iAmWinner && v.phase === 'buzzed' && Array.isArray(v.options) && v.options.length > 0) {
+        const letters = ['A', 'B', 'C', 'D'];
+        const colors = ['bg-sky-500', 'bg-amber-500', 'bg-emerald-500', 'bg-fuchsia-500'];
+        return `
+          <div class="max-w-sm mx-auto mt-1">
+            ${header}
+            <div class="mb-3 p-2.5 rounded-2xl bg-emerald-500/20 border-2 border-emerald-400 text-center">
+              <div class="text-sm font-black text-emerald-300">⚡ ТЫ ПЕРВЫЙ! ВЫБИРАЙ ОТВЕТ:</div>
+            </div>
+            <div class="text-center text-sm font-bold text-blue-100 mb-3">${esc(v.question)}</div>
+            <div class="space-y-2.5">
+              ${v.options.map((opt, idx) => `
+                <button data-client-buzz-ans="${idx}" class="comic-btn w-full p-4 rounded-2xl ${colors[idx]} text-white font-black text-left flex items-center gap-3 active:scale-95 transition">
+                  <span class="w-9 h-9 rounded-xl bg-slate-950/35 border-2 border-slate-950 flex items-center justify-center shrink-0">${letters[idx]}</span>
+                  <span class="text-base leading-tight">${esc(opt)}</span>
+                </button>
+              `).join('')}
+            </div>
+            ${reactBar}
+          </div>
+        `;
+      }
+
       let btnClass = '', btnLabel = 'ЖМИ!', subText = 'Кто первый — тот отвечает!', disabled = false;
       if (v.lockedOut) { btnClass = 'waiting'; btnLabel = 'МИМО'; subText = 'Ход перешёл другим 🔥'; disabled = true; }
-      else if (iAmWinner) { btnClass = 'winner'; btnLabel = 'ОТВЕЧАЙ!'; subText = 'Ты первым! Говори ответ!'; disabled = true; }
+      else if (iAmWinner && v.phase === 'reveal') { btnClass = 'winner'; btnLabel = 'ГОТОВО'; subText = 'Смотри правильный ответ на ТВ!'; disabled = true; }
       else if (someoneElse || v.phase !== 'question') { btnClass = 'waiting'; btnLabel = someoneElse ? 'ПОЗДНО' : 'ЖДИ'; subText = someoneElse ? `Опередил: ${v.buzzedName}` : 'Жди следующий вопрос'; disabled = true; }
 
       return `
@@ -2994,12 +3021,31 @@
           if (btnPhoneBuzz.disabled) return;
           if (e) e.preventDefault();
           ensureAudio(); sfxBuzz();
+          btnPhoneBuzz.style.transform = 'translateY(8px) scale(0.96)';
+          if (clientConn && clientConn.open) {
+            publishJson(topicHost(state.joinCode), { type: 'buzz', id: state.myId }, 1);
+          }
           btnPhoneBuzz.disabled = true;
-          btnPhoneBuzz.classList.add('waiting');
-          if (clientConn && clientConn.open) publishJson(topicHost(state.joinCode), { type: 'buzz', id: state.myId }, 0);
+          setTimeout(() => {
+            if (btnPhoneBuzz && state.clientView.phase === 'question' && !state.clientView.buzzedPlayerId) {
+              btnPhoneBuzz.disabled = false;
+              btnPhoneBuzz.style.transform = '';
+            }
+          }, 900);
         };
         btnPhoneBuzz.onpointerdown = fireBuzz;
       }
+      document.querySelectorAll('[data-client-buzz-ans]').forEach(btn => {
+        btn.onclick = () => {
+          ensureAudio(); sfxPop();
+          const idx = Number(btn.getAttribute('data-client-buzz-ans'));
+          if (clientConn && clientConn.open) {
+            publishJson(topicHost(state.joinCode), { type: 'buzzAnswer', id: state.myId, option: idx }, 1);
+          }
+          document.querySelectorAll('[data-client-buzz-ans]').forEach(b => { b.disabled = true; });
+          btn.classList.add('ring-4', 'ring-yellow-300');
+        };
+      });
       document.querySelectorAll('[data-client-vote]').forEach(btn => {
         btn.onclick = () => {
           ensureAudio(); sfxPop();
