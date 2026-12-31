@@ -897,8 +897,8 @@
     // MQTT WEBSOCKET REAL-TIME SYNC (WORKS WITHOUT VPN ON LAPTOP & IPHONE!)
     // =========================================================================
     const MQTT_BROKERS = [
-      'wss://broker.emqx.io:8084/mqtt',
       'wss://broker.hivemq.com:8884/mqtt',
+      'wss://broker.emqx.io:8084/mqtt',
       'wss://test.mosquitto.org:8081/mqtt'
     ];
     let mqttClient = null;
@@ -949,7 +949,8 @@
           clientId: 'qb_host_' + state.roomCode + '_' + Math.random().toString(36).slice(2, 7),
           clean: true,
           connectTimeout: 7000,
-          reconnectPeriod: 3000
+          reconnectPeriod: 1500,
+          keepalive: 15
         });
         mqttClient = c;
 
@@ -1096,7 +1097,7 @@
       if (state.role === 'host' && mqttClient && mqttClient.connected && state.players.some(p => p.remote)) {
         broadcastHostState();
       }
-    }, 5000);
+    }, 6000);
 
     function connectPlayerToRoom(code) {
       destroyPeer();
@@ -1128,7 +1129,8 @@
           clientId: 'qb_p_' + state.myId + '_' + Math.random().toString(36).slice(2, 6),
           clean: true,
           connectTimeout: 7000,
-          reconnectPeriod: 2500
+          reconnectPeriod: 1500,
+          keepalive: 15
         });
         mqttClient = c;
 
@@ -1189,6 +1191,13 @@
             showToast(msg.msg || 'Ошибка входа');
             state.clientStatus = 'error';
             render();
+          } else if (msg.type === 'buzz_fast') {
+            if (state.clientView.screen === 'playing' && state.clientView.gameMode === 'buzzer' && state.clientView.phase === 'question') {
+              state.clientView.phase = 'buzzed';
+              state.clientView.buzzedPlayerId = msg.id;
+              state.clientView.buzzedName = msg.name || '';
+              render();
+            }
           } else if (msg.type === 'state_all') {
             if (typeof msg.seq === 'number' && msg.seq < clientLastSeq && (clientLastSeq - msg.seq) < 50) return;
             clientLastSeq = typeof msg.seq === 'number' ? msg.seq : clientLastSeq;
@@ -1683,13 +1692,16 @@
       if (!state.usedQIndices.includes(state.qIndex)) state.usedQIndices.push(state.qIndex);
 
       if (state.isDouble) {
+        state.hostMessage = `${pick(ROASTS.doubleIntro)} ${q.cat} за ${getCurrentPts()}! ${q.q}`;
+        broadcastHostState();
         sfxDouble();
-        setHostMessage(`${pick(ROASTS.doubleIntro)} ${q.cat} за ${getCurrentPts()}! ${q.q}`, true);
       } else {
-        setHostMessage(`${q.cat} за ${getCurrentPts()}! ${q.q}`, true);
+        state.hostMessage = `${q.cat} за ${getCurrentPts()}! ${q.q}`;
+        broadcastHostState();
       }
       startQuestionTimer();
       render();
+      speakText(state.hostMessage);
     }
 
     function hostHandleBuzz(playerId) {
@@ -1707,6 +1719,7 @@
       if (state.phase === 'question') {
         state.buzzedPlayerId = playerId;
         state.phase = 'buzzed';
+        publishJson(topicAll(state.roomCode), { type: 'buzz_fast', id: playerId, name: p.name }, 0, false);
         broadcastHostState();
         sfxBuzz();
         setHostMood('happy', 1500);
@@ -3031,7 +3044,7 @@
           ensureAudio(); sfxBuzz();
           btnPhoneBuzz.style.transform = 'translateY(8px) scale(0.96)';
           if (clientConn && clientConn.open) {
-            publishJson(topicHost(state.joinCode), { type: 'buzz', id: state.myId }, 1);
+            publishJson(topicHost(state.joinCode), { type: 'buzz', id: state.myId }, 0);
           }
           btnPhoneBuzz.disabled = true;
           setTimeout(() => {
@@ -3048,7 +3061,7 @@
           ensureAudio(); sfxPop();
           const idx = Number(btn.getAttribute('data-client-buzz-ans'));
           if (clientConn && clientConn.open) {
-            publishJson(topicHost(state.joinCode), { type: 'buzzAnswer', id: state.myId, option: idx }, 1);
+            publishJson(topicHost(state.joinCode), { type: 'buzzAnswer', id: state.myId, option: idx }, 0);
           }
           document.querySelectorAll('[data-client-buzz-ans]').forEach(b => { b.disabled = true; });
           btn.classList.add('ring-4', 'ring-yellow-300');
