@@ -864,7 +864,7 @@
     function getJoinUrl() {
       const base = window.location.href.split('?')[0].split('#')[0];
       if (base.startsWith('http://') || base.startsWith('https://')) {
-        return `${base}?room=${encodeURIComponent(state.roomCode)}`;
+        return `${base}?room=${encodeURIComponent(state.roomCode)}&b=${mqttBrokerIdx % MQTT_BROKERS.length}`;
       }
       return `ROOM:${state.roomCode}`;
     }
@@ -920,10 +920,10 @@
     let hostStateSeq = 0;
     let clientLastSeq = -1;
 
-    function publishJson(topic, payload, qos = 1) {
+    function publishJson(topic, payload, qos = 0, retain = false) {
       if (!mqttClient || !mqttClient.connected) return false;
       try {
-        mqttClient.publish(topic, JSON.stringify(payload), { qos });
+        mqttClient.publish(topic, JSON.stringify(payload), { qos, retain });
         return true;
       } catch (_) {
         return false;
@@ -1088,7 +1088,7 @@
         wagerBets: { ...state.wagerBets },
         wagerAnswers: { ...state.wagerAnswers },
         teamMode: state.teamMode
-      }, 1);
+      }, 0, true);
     }
 
     // Keep-alive sync every 2s so NO iPhone can ever stay stuck on ПОЗДНО
@@ -1096,7 +1096,7 @@
       if (state.role === 'host' && mqttClient && mqttClient.connected && state.players.some(p => p.remote)) {
         broadcastHostState();
       }
-    }, 2000);
+    }, 5000);
 
     function connectPlayerToRoom(code) {
       destroyPeer();
@@ -1190,7 +1190,7 @@
             state.clientStatus = 'error';
             render();
           } else if (msg.type === 'state_all') {
-            if (typeof msg.seq === 'number' && msg.seq < clientLastSeq) return;
+            if (typeof msg.seq === 'number' && msg.seq < clientLastSeq && (clientLastSeq - msg.seq) < 50) return;
             clientLastSeq = typeof msg.seq === 'number' ? msg.seq : clientLastSeq;
             const pid = state.myId;
             const myScore = (msg.scores && msg.scores[pid] !== undefined) ? msg.scores[pid] : (state.clientView.myScore || 0);
@@ -1226,7 +1226,8 @@
         });
       };
 
-      tryBroker(0);
+      const urlB = Number(new URLSearchParams(window.location.search).get("b"));
+      tryBroker(!isNaN(urlB) && urlB >= 0 && urlB < MQTT_BROKERS.length ? urlB : 0);
     }
 
     // =========================================================================
@@ -2689,7 +2690,7 @@
       const header = `
         <div class="flex items-center justify-between bg-slate-950/80 border-2 border-slate-700 rounded-2xl px-4 py-2.5 mb-3">
           <div class="font-black text-base">${state.myEmoji} ${esc(state.myName)}</div>
-          <div class="px-3 py-1 rounded-full bg-yellow-400 text-slate-950 font-black text-sm">${v.myScore}</div>
+          <div class="flex items-center gap-1.5"><button id="btnPhoneResync" class="w-8 h-8 rounded-full bg-slate-800 border border-slate-600 text-sm" title="Обновить">🔄</button><div class="px-3 py-1 rounded-full bg-yellow-400 text-slate-950 font-black text-sm">${v.myScore}</div></div>
         </div>
       `;
       const reactBar = `
@@ -3015,6 +3016,13 @@
       if (btnJoinRoom) btnJoinRoom.onclick = () => { ensureAudio(); connectPlayerToRoom(state.joinCode); };
       const btnBackHome = document.getElementById('btnBackHome');
       if (btnBackHome) btnBackHome.onclick = () => { destroyPeer(); state.role = 'landing'; render(); };
+      const btnPhoneResync = document.getElementById('btnPhoneResync');
+      if (btnPhoneResync) btnPhoneResync.onclick = () => {
+        ensureAudio(); sfxPop();
+        clientLastSeq = -1;
+        publishJson(topicHost(state.joinCode), { type: 'resync', id: state.myId }, 0);
+        showToast('Синхронизирую...');
+      };
       const btnPhoneBuzz = document.getElementById('btnPhoneBuzz');
       if (btnPhoneBuzz) {
         const fireBuzz = (e) => {
@@ -3105,6 +3113,11 @@
       const params = new URLSearchParams(window.location.search);
       const roomParam = params.get('room');
       if (roomParam) { state.role = 'player'; state.joinCode = roomParam.toUpperCase().slice(0, 4); }
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && state.role === 'player' && state.clientJoined && state.joinCode) {
+          publishJson(topicHost(state.joinCode), { type: 'resync', id: state.myId }, 0);
+        }
+      });
       render();
     })();
   </script>
