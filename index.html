@@ -7,7 +7,7 @@
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://unpkg.com/mqtt@5.10.3/dist/mqtt.min.js"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800;900&family=Rubik:wght@500;600;700;800;900&display=swap');
 
@@ -894,71 +894,105 @@
     }
 
     // =========================================================================
-    // PEERJS HOST & CLIENT SYNC
+    // MQTT WEBSOCKET REAL-TIME SYNC (WORKS WITHOUT VPN ON LAPTOP & IPHONE!)
     // =========================================================================
+    const MQTT_BROKERS = [
+      'wss://broker.emqx.io:8084/mqtt',
+      'wss://broker.hivemq.com:8884/mqtt',
+      'wss://test.mosquitto.org:8081/mqtt'
+    ];
+    let mqttClient = null;
+    let mqttBrokerIdx = 0;
+
+    function topicHost(code) { return `quizbryak/v2/${String(code).toUpperCase()}/host`; }
+    function topicClient(code, pid) { return `quizbryak/v2/${String(code).toUpperCase()}/p/${pid}`; }
+    function topicAll(code) { return `quizbryak/v2/${String(code).toUpperCase()}/all`; }
+
     function destroyPeer() {
-      if (peer) { try { peer.destroy(); } catch (_) {} peer = null; }
+      if (mqttClient) {
+        try { mqttClient.end(true); } catch (_) {}
+        mqttClient = null;
+      }
       Object.keys(hostConns).forEach(k => delete hostConns[k]);
       clientConn = null;
     }
 
-    const PEER_CONFIG = {
-      debug: 1,
-      config: {
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'stun:stun1.l.google.com:19302' },
-          { urls: 'stun:stun2.l.google.com:19302' },
-          { urls: 'stun:stun.cloudflare.com:3478' },
-          { urls: 'stun:global.stun.twilio.com:3478' }
-        ]
+    function publishJson(topic, payload) {
+      if (!mqttClient || !mqttClient.connected) return false;
+      try {
+        mqttClient.publish(topic, JSON.stringify(payload), { qos: 0 });
+        return true;
+      } catch (_) {
+        return false;
       }
-    };
+    }
 
     function initHostPeer() {
       destroyPeer();
-      if (typeof Peer === 'undefined') {
+      if (typeof mqtt === 'undefined') {
         state.peerStatus = 'offline';
-        state.peerError = 'Сеть P2P недоступна, используйте локальный режим.';
+        state.peerError = 'Модуль связи не загрузился — работает локальный режим.';
         updateConnBadge();
+        render();
         return;
       }
       state.peerStatus = 'connecting';
       updateConnBadge();
-      const peerId = 'quizbryak-room-' + state.roomCode.toUpperCase();
+      const brokerUrl = MQTT_BROKERS[mqttBrokerIdx % MQTT_BROKERS.length];
+      let switched = false;
+
       try {
-        peer = new Peer(peerId, PEER_CONFIG);
-        peer.on('open', () => {
+        const c = mqtt.connect(brokerUrl, {
+          clientId: 'qb_host_' + state.roomCode + '_' + Math.random().toString(36).slice(2, 7),
+          clean: true,
+          connectTimeout: 7000,
+          reconnectPeriod: 3000
+        });
+        mqttClient = c;
+
+        const fallbackTimer = setTimeout(() => {
+          if (c !== mqttClient || c.connected || switched) return;
+          switched = true;
+          if (mqttBrokerIdx + 1 < MQTT_BROKERS.length) {
+            mqttBrokerIdx += 1;
+            initHostPeer();
+          } else {
+            state.peerStatus = 'offline';
+            state.peerError = 'Серверы связи не ответили — можно играть локально на этом экране.';
+            updateConnBadge();
+            render();
+          }
+        }, 7500);
+
+        c.on('connect', () => {
+          clearTimeout(fallbackTimer);
+          c.subscribe(topicHost(state.roomCode));
           state.peerStatus = 'online';
           state.peerError = '';
           updateConnBadge();
           render();
         });
-        peer.on('connection', conn => {
-          conn.on('open', () => {
-            try { conn.send({ type: 'host_ready', roomCode: state.roomCode }); } catch (_) {}
-          });
-          conn.on('data', data => handleHostIncoming(conn, data));
-          conn.on('error', err => console.warn('Host conn error:', err));
-          conn.on('close', () => {
-            const p = state.players.find(pl => hostConns[pl.id] === conn);
-            if (p) {
-              p.connected = false;
-              delete hostConns[p.id];
-              if (state.screen === 'lobby') render();
-            }
-          });
+
+        c.on('message', (topic, message) => {
+          try {
+            const data = JSON.parse(message.toString());
+            handleHostIncoming(null, data);
+          } catch (_) {}
         });
-        peer.on('error', err => {
-          if (err && err.type === 'unavailable-id') {
-            state.roomCode = generateRoomCode();
-            setTimeout(initHostPeer, 200);
-            return;
+
+        c.on('error', () => {
+          if (switched || c.connected) return;
+          switched = true;
+          clearTimeout(fallbackTimer);
+          if (mqttBrokerIdx + 1 < MQTT_BROKERS.length) {
+            mqttBrokerIdx += 1;
+            initHostPeer();
+          } else {
+            state.peerStatus = 'offline';
+            state.peerError = 'Не удалось подключить онлайн-комнату — работает локальный режим.';
+            updateConnBadge();
+            render();
           }
-          state.peerStatus = 'offline';
-          state.peerError = 'Онлайн-связь недоступна в окне предпросмотра — работает локальный режим!';
-          updateConnBadge();
-          render();
         });
       } catch (_) {
         state.peerStatus = 'offline';
@@ -967,7 +1001,7 @@
       }
     }
 
-    function handleHostIncoming(conn, data) {
+    function handleHostIncoming(_conn, data) {
       if (!data || typeof data !== 'object') return;
       if (data.type === 'join') {
         const pid = String(data.id || ('p_' + Math.random().toString(36).slice(2, 8)));
@@ -976,7 +1010,7 @@
         let p = state.players.find(x => x.id === pid);
         if (!p) {
           if (state.players.length >= 20) {
-            conn.send({ type: 'error', msg: 'В комнате уже максимум 20 игроков!' });
+            publishJson(topicClient(state.roomCode, pid), { type: 'error', msg: 'В комнате уже максимум 20 игроков!' });
             return;
           }
           p = { id: pid, name, emoji, score: 0, streak: 0, connected: true, remote: true, burned: false, fastestMs: null, burns: 0, correctCount: 0, team: TEAMS[state.players.length % 2].id };
@@ -986,8 +1020,7 @@
         } else {
           p.name = name; p.emoji = emoji; p.connected = true;
         }
-        hostConns[pid] = conn;
-        conn.send({ type: 'joined', id: pid, roomCode: state.roomCode });
+        publishJson(topicClient(state.roomCode, pid), { type: 'joined', id: pid, roomCode: state.roomCode });
         broadcastHostState();
         render();
       } else if (data.type === 'buzz') {
@@ -1013,38 +1046,39 @@
     }
 
     function broadcastHostState() {
+      if (!mqttClient || !mqttClient.connected) return;
       const q = getCurrentQuestion();
       const buzzedP = state.players.find(p => p.id === state.buzzedPlayerId);
-      Object.entries(hostConns).forEach(([pid, conn]) => {
-        if (!conn || !conn.open) return;
-        const p = state.players.find(x => x.id === pid);
-        try {
-          conn.send({
-            type: 'state',
-            screen: state.screen,
-            gameMode: state.gameMode,
-            phase: state.phase,
-            question: q ? q.q : '',
-            options: q ? q.options : [],
-            cat: q ? q.cat : '',
-            pts: getCurrentPts(),
-            isDouble: state.isDouble,
-            buzzedPlayerId: state.buzzedPlayerId,
-            buzzedName: buzzedP ? buzzedP.name : '',
-            lockedOut: state.lockedOutIds.includes(pid),
-            myVote: state.votes[pid] !== undefined ? state.votes[pid] : null,
-            correct: state.phase === 'reveal' && q ? q.correct : null,
-            myScore: p ? p.score : 0,
-            hostMessage: state.hostMessage,
-            wagerPhase: state.wagerPhase,
-            wagerQuestion: state.wagerQuestion ? { q: state.wagerQuestion.q, options: state.wagerQuestion.options, cat: state.wagerQuestion.cat } : null,
-            myBet: state.wagerBets[pid] !== undefined ? state.wagerBets[pid] : null,
-            myWagerAns: state.wagerAnswers[pid] !== undefined ? state.wagerAnswers[pid] : null,
-            maxBet: p ? Math.max(100, p.score) : 100,
-            teamMode: state.teamMode,
-            myTeam: p ? p.team : 'blue'
-          });
-        } catch (_) {}
+      const base = {
+        type: 'state',
+        screen: state.screen,
+        gameMode: state.gameMode,
+        phase: state.phase,
+        question: q ? q.q : '',
+        options: q ? q.options : [],
+        cat: q ? q.cat : '',
+        pts: getCurrentPts(),
+        isDouble: state.isDouble,
+        buzzedPlayerId: state.buzzedPlayerId,
+        buzzedName: buzzedP ? buzzedP.name : '',
+        correct: state.phase === 'reveal' && q ? q.correct : null,
+        hostMessage: state.hostMessage,
+        wagerPhase: state.wagerPhase,
+        wagerQuestion: state.wagerQuestion ? { q: state.wagerQuestion.q, options: state.wagerQuestion.options, cat: state.wagerQuestion.cat } : null,
+        teamMode: state.teamMode
+      };
+      state.players.forEach(p => {
+        if (!p.remote) return;
+        publishJson(topicClient(state.roomCode, p.id), {
+          ...base,
+          lockedOut: state.lockedOutIds.includes(p.id),
+          myVote: state.votes[p.id] !== undefined ? state.votes[p.id] : null,
+          myScore: p.score,
+          myBet: state.wagerBets[p.id] !== undefined ? state.wagerBets[p.id] : null,
+          myWagerAns: state.wagerAnswers[p.id] !== undefined ? state.wagerAnswers[p.id] : null,
+          maxBet: Math.max(100, p.score),
+          myTeam: p.team
+        });
       });
     }
 
@@ -1057,84 +1091,103 @@
       state.clientStatus = 'connecting';
       updateConnBadge();
       render();
-      if (typeof Peer === 'undefined') {
+      if (typeof mqtt === 'undefined') {
         state.clientStatus = 'error';
-        showToast('Не удалось загрузить модуль связи.');
+        showToast('Модуль связи не загрузился.');
         render();
         return;
       }
-      try {
-        peer = new Peer(PEER_CONFIG);
-        peer.on('open', () => {
-          const conn = peer.connect('quizbryak-room-' + cleanCode, { reliable: true });
-          clientConn = conn;
-          let joinRetry = null;
-          let joinTimeout = setTimeout(() => {
-            if (!state.clientJoined) {
-              state.clientStatus = 'error';
-              showToast('Не удалось достучаться до комнаты ' + cleanCode + '. Проверь код и интернет (попробуй включить/выключить Wi-Fi).');
-              render();
-            }
-          }, 12000);
-          const sendJoin = () => {
-            if (conn && conn.open && !state.clientJoined) {
-              try { conn.send({ type: 'join', id: state.myId, name: state.myName.trim(), emoji: state.myEmoji }); } catch (_) {}
-            }
-          };
-          conn.on('open', () => {
-            sendJoin();
-            joinRetry = setInterval(() => {
-              if (state.clientJoined) { clearInterval(joinRetry); clearTimeout(joinTimeout); return; }
-              sendJoin();
-            }, 900);
-          });
-          conn.on('data', msg => {
-            if (!msg || typeof msg !== 'object') return;
-            if (msg.type === 'host_ready') {
-              if (!state.clientJoined) {
-                try { conn.send({ type: 'join', id: state.myId, name: state.myName.trim(), emoji: state.myEmoji }); } catch (_) {}
-              }
-            } else if (msg.type === 'joined') {
-              if (joinRetry) clearInterval(joinRetry);
-              clearTimeout(joinTimeout);
-              state.clientJoined = true;
-              state.clientStatus = 'joined';
-              sfxCorrect();
-              updateConnBadge();
-              render();
-            } else if (msg.type === 'error') {
-              showToast(msg.msg || 'Ошибка входа');
-              state.clientStatus = 'error';
-              render();
-            } else if (msg.type === 'state') {
-              state.clientView = msg;
-              render();
-            }
-          });
-          conn.on('close', () => {
-            state.clientStatus = 'disconnected';
-            state.clientJoined = false;
-            showToast('Связь с экраном ТВ потеряна');
-            updateConnBadge();
-            render();
-          });
-          conn.on('error', () => {
-            state.clientStatus = 'error';
-            showToast('Комната не найдена. Проверь код.');
-            updateConnBadge();
-            render();
-          });
-        });
-        peer.on('error', () => {
+
+      const tryBroker = (bIdx) => {
+        if (bIdx >= MQTT_BROKERS.length) {
           state.clientStatus = 'error';
-          showToast('Не удалось подключиться к комнате ' + cleanCode);
+          showToast('Не удалось подключиться. Проверь интернет.');
           updateConnBadge();
           render();
+          return;
+        }
+        const brokerUrl = MQTT_BROKERS[bIdx];
+        let switched = false;
+        const c = mqtt.connect(brokerUrl, {
+          clientId: 'qb_p_' + state.myId + '_' + Math.random().toString(36).slice(2, 6),
+          clean: true,
+          connectTimeout: 7000,
+          reconnectPeriod: 2500
         });
-      } catch (_) {
-        state.clientStatus = 'error';
-        render();
-      }
+        mqttClient = c;
+
+        // Lightweight wrapper so existing client send calls work unchanged
+        clientConn = {
+          open: true,
+          send: (obj) => publishJson(topicHost(cleanCode), obj)
+        };
+
+        let joinRetry = null;
+        const failTimer = setTimeout(() => {
+          if (c !== mqttClient || state.clientJoined || switched) return;
+          if (!c.connected) {
+            switched = true;
+            try { c.end(true); } catch (_) {}
+            tryBroker(bIdx + 1);
+          } else {
+            clearInterval(joinRetry);
+            state.clientStatus = 'error';
+            showToast('Комната ' + cleanCode + ' не отвечает. Проверь код на ноутбуке!');
+            updateConnBadge();
+            render();
+          }
+        }, 10000);
+
+        c.on('connect', () => {
+          c.subscribe(topicClient(cleanCode, state.myId));
+          c.subscribe(topicAll(cleanCode));
+          const sendJoin = () => {
+            if (!state.clientJoined) {
+              publishJson(topicHost(cleanCode), { type: 'join', id: state.myId, name: state.myName.trim(), emoji: state.myEmoji });
+            }
+          };
+          sendJoin();
+          joinRetry = setInterval(() => {
+            if (state.clientJoined) { clearInterval(joinRetry); clearTimeout(failTimer); return; }
+            sendJoin();
+          }, 1200);
+        });
+
+        c.on('message', (_topic, message) => {
+          let msg;
+          try { msg = JSON.parse(message.toString()); } catch (_) { return; }
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'joined') {
+            if (joinRetry) clearInterval(joinRetry);
+            clearTimeout(failTimer);
+            state.clientJoined = true;
+            state.clientStatus = 'joined';
+            sfxCorrect();
+            updateConnBadge();
+            render();
+          } else if (msg.type === 'error') {
+            if (joinRetry) clearInterval(joinRetry);
+            clearTimeout(failTimer);
+            showToast(msg.msg || 'Ошибка входа');
+            state.clientStatus = 'error';
+            render();
+          } else if (msg.type === 'state') {
+            state.clientView = msg;
+            render();
+          }
+        });
+
+        c.on('error', () => {
+          if (switched || state.clientJoined) return;
+          switched = true;
+          clearTimeout(failTimer);
+          if (joinRetry) clearInterval(joinRetry);
+          try { c.end(true); } catch (_) {}
+          tryBroker(bIdx + 1);
+        });
+      };
+
+      tryBroker(0);
     }
 
     // =========================================================================
